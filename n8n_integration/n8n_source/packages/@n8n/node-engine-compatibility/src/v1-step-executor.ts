@@ -3,14 +3,17 @@ import type {
 	IStepExecutor,
 	StepExecutionRequest,
 	StepExecutionResult,
+	StepSlots,
 } from '@n8n/engine';
 import { attachStepErrorDetails } from '@n8n/engine';
 import { UnrecognizedNodeTypeError } from 'n8n-core';
-import type { INodeExecutionData } from 'n8n-workflow';
+import type { INode, INodeExecutionData, INodeType, Workflow } from 'n8n-workflow';
 import {
 	CHAT_NODE_TYPE,
 	Expression,
 	isNodeClassInstance,
+	NodeConnectionTypes,
+	NodeHelpers,
 	WAIT_FOR_SUB_EXECUTION,
 	WAIT_INDEFINITELY,
 } from 'n8n-workflow';
@@ -28,12 +31,14 @@ import {
 } from './errors';
 import { isV1NodeStepConfig } from './guards';
 import { fromStepInputs, toStepOutputs } from './io';
+import { convergingSlots, itemLinks, relinkOutputItems } from './item-links';
 import { SubWorkflowCalls } from './sub-workflow-calls';
 import { attachResponseHooks } from './v1-response-hooks';
 import type {
 	ExecutableNodeType,
 	NodeRunResult,
 	RunNodeParams,
+	SubNode,
 	V1NodeStepConfig,
 	V1StepExecutorDeps,
 } from './types';
@@ -46,7 +51,9 @@ import {
 	toV1Node,
 	toV1Sources,
 	toV1Workflow,
+	withSubNodes,
 } from './v1-adapters';
+import { nodeNamesById } from './v1-run-data';
 
 /**
  * Turns what the node recorded into a wait declaration.
@@ -92,11 +99,43 @@ function toStepResult(
 }
 
 /**
+ * A node with Always Output Data that returned no items on any declared output
+ * gets one empty item on its first output, so the nodes after it still run. The
+ * item links to every input item. As in v1, a node with several outputs, such as
+ * If, gets no empty item while one of its outputs has items. Slots past the
+ * declared outputs do not count: the Filter node returns its discarded items in one.
+ */
+function ensureAlwaysOutputData(
+	nodeResult: INodeExecutionData[][],
+	inputs: StepSlots,
+	declaredMainOutputs: number,
+): INodeExecutionData[][] {
+	// A node may leave an output slot null; the type says otherwise.
+	const hasItems = nodeResult
+		.slice(0, declaredMainOutputs)
+		.some((items) => Array.isArray(items) && items.length > 0);
+	if (hasItems) return nodeResult;
+
+	const pairedItem = fromStepInputs(inputs).flatMap((items, input) =>
+		items.map((_, item) => ({ item, input })),
+	);
+	const [, ...rest] = nodeResult;
+	return [[{ json: {}, pairedItem }], ...rest];
+}
+
+function countMainOutputs(workflow: Workflow, node: INode, nodeType: ExecutableNodeType): number {
+	const outputs = NodeHelpers.getNodeOutputs(workflow, node, nodeType.description);
+	return NodeHelpers.getConnectionTypes(outputs).filter(
+		(output) => output === NodeConnectionTypes.Main,
+	).length;
+}
+
+/**
  * Runs `v1-node` steps by adapting them to the v1 node runtime.
  *
  * A step is executable when its type is `v1-node`, its config is a valid
- * `V1NodeStepConfig`, and the config names a registered node type with an
- * `execute` method.
+ * `V1NodeStepConfig`, the config names a registered node type with an
+ * `execute` method, and each sub-node in its tree names a registered node type.
  */
 export class V1StepExecutor implements IStepExecutor {
 	constructor(private readonly deps: V1StepExecutorDeps) {}
@@ -104,7 +143,8 @@ export class V1StepExecutor implements IStepExecutor {
 	async execute(request: StepExecutionRequest): Promise<StepExecutionResult> {
 		this.validateExpressionEngine();
 		const stepConfig = this.validateStepConfig(request.node);
-		const nodeType = this.resolveNodeType(stepConfig);
+		const nodeType = this.resolveExecutableNodeType(stepConfig);
+		this.assertSubNodeTypesInstalled(stepConfig.subNodes);
 		const stepData = await this.deps.loadStepData(request.context);
 
 		const node = toV1Node(request.node, stepConfig);
@@ -114,12 +154,16 @@ export class V1StepExecutor implements IStepExecutor {
 			throw new UnsupportedWaitError(node.name, 'an approval');
 		}
 
-		const execution = toV1Execution(
-			stepData.graph,
-			stepData.outputsByNode,
-			request.node.id,
-			request.context.iteration,
-			stepData.outputSourcesByNode,
+		const execution = withSubNodes(
+			toV1Execution(
+				stepData.graph,
+				stepData.outputsByNode,
+				request.node.id,
+				request.context.iteration,
+				stepData.outputSourcesByNode,
+			),
+			node.name,
+			stepConfig.subNodes,
 		);
 		const workflow = toV1Workflow(request.context.workflowId, node, execution, this.deps.nodeTypes);
 
@@ -128,6 +172,11 @@ export class V1StepExecutor implements IStepExecutor {
 		);
 		attachResponseHooks(additionalData, request);
 
+		const links = itemLinks(
+			request.inputSources,
+			convergingSlots(stepData.graph, request.node.id),
+			nodeNamesById(stepData.graph),
+		);
 		const context = toV1ExecuteContext({
 			node,
 			workflow,
@@ -141,6 +190,7 @@ export class V1StepExecutor implements IStepExecutor {
 			additionalData,
 			stepContext: request.context,
 			itemsByConnection: fromStepInputs(request.inputs),
+			itemLinks: links,
 			resumeToken: this.deps.resumeToken?.({ executionId: request.context.executionId }),
 			subWorkflowCalls: new SubWorkflowCalls(node, request.context, this.deps.resolveSubWorkflow),
 			subExecutionResume: request.resume,
@@ -152,7 +202,14 @@ export class V1StepExecutor implements IStepExecutor {
 
 		return await workflow.expression.withIsolate(async () => {
 			const nodeResult = await this.runNode({ nodeType, context });
-			return toStepResult(context, nodeResult);
+			const outputs = stepConfig.alwaysOutputData
+				? ensureAlwaysOutputData(
+						nodeResult,
+						request.inputs,
+						countMainOutputs(workflow, node, nodeType),
+					)
+				: nodeResult;
+			return toStepResult(context, relinkOutputItems(outputs, links));
 		});
 	}
 
@@ -171,10 +228,23 @@ export class V1StepExecutor implements IStepExecutor {
 		return config;
 	}
 
-	private resolveNodeType({
-		nodeType: typeName,
-		typeVersion,
-	}: V1NodeStepConfig): ExecutableNodeType {
+	private resolveExecutableNodeType(config: V1NodeStepConfig): ExecutableNodeType {
+		const nodeType = this.installedNodeType(config);
+		if (typeof nodeType.execute !== 'function') throw new UnsupportedNodeTypeError(config.nodeType);
+
+		return nodeType as ExecutableNodeType;
+	}
+
+	// The step's `Workflow` accepts missing node types (see `tolerantNodeTypes`), so check
+	// sub-nodes here. Otherwise `getInputConnectionData` fails later with a TypeError.
+	private assertSubNodeTypesInstalled(subNodes: SubNode[] = []): void {
+		for (const subNode of subNodes) {
+			this.installedNodeType(subNode.config);
+			this.assertSubNodeTypesInstalled(subNode.config.subNodes);
+		}
+	}
+
+	private installedNodeType({ nodeType: typeName, typeVersion }: V1NodeStepConfig): INodeType {
 		const nodeType = this.deps.nodeTypes.getByNameAndVersion(typeName, typeVersion);
 
 		if (!nodeType) {
@@ -182,9 +252,7 @@ export class V1StepExecutor implements IStepExecutor {
 			throw new UnrecognizedNodeTypeError(packageName, name);
 		}
 
-		if (typeof nodeType.execute !== 'function') throw new UnsupportedNodeTypeError(typeName);
-
-		return nodeType as ExecutableNodeType;
+		return nodeType;
 	}
 
 	/**
