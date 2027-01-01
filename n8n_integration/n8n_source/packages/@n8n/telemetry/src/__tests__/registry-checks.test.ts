@@ -281,6 +281,7 @@ describe('TELEMETRY_EVENT', () => {
 		const event = TELEMETRY_EVENT.AGENTS.AGENT_TEST_REQUEST_SIMULATED;
 		const request = {
 			agent_id: 'agent-1',
+			thread_id: 'thread-1',
 			user_id: 'user-1',
 			vendor: 'slack',
 			node_type: 'n8n-nodes-base.slackTool',
@@ -297,10 +298,30 @@ describe('TELEMETRY_EVENT', () => {
 				name: 'a fallback without a vendor or node type',
 				payload: {
 					agent_id: 'agent-1',
+					thread_id: 'thread-1',
 					user_id: 'user-1',
 					served_by: 'llm-mock',
 					fallback_reason: 'gym_unsupported_tool',
 					protocol: 'mcp',
+				},
+			},
+			{
+				name: 'a fallback because the Gym did not load',
+				payload: { ...request, served_by: 'llm-mock', fallback_reason: 'gym_not_loaded' },
+			},
+			...(['world_store_unavailable', 'world_missing', 'world_restore_failed'] as const).map(
+				(reason) => ({
+					name: `the first request after a lost world (${reason})`,
+					payload: { ...request, served_by: 'gym', world_lost_reason: reason },
+				}),
+			),
+			{
+				name: 'a fallback after a lost world',
+				payload: {
+					...request,
+					served_by: 'llm-mock',
+					fallback_reason: 'gym_unknown_host',
+					world_lost_reason: 'world_missing',
 				},
 			},
 		])('accepts $name', ({ payload }) => {
@@ -327,6 +348,10 @@ describe('TELEMETRY_EVENT', () => {
 				payload: { ...request, served_by: 'llm-mock', fallback_reason: 'real_call' },
 			},
 			{ name: 'an unknown served_by', payload: { ...request, served_by: 'real_service' } },
+			{
+				name: 'an unknown lost world reason',
+				payload: { ...request, served_by: 'gym', world_lost_reason: 'user_reset' },
+			},
 		])('rejects $name', ({ payload }) => {
 			expect(event.getValidationError(payload)).not.toBeNull();
 		});

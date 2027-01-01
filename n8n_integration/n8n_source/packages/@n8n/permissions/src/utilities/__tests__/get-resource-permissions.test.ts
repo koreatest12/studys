@@ -41,6 +41,7 @@ describe('permissions', () => {
 			securitySettings: {},
 			sourceControl: {},
 			promotions: {},
+			customField: {},
 			tag: {},
 			user: {},
 			variable: {},
@@ -156,6 +157,7 @@ describe('permissions', () => {
 			securitySettings: {},
 			sourceControl: {},
 			promotions: {},
+			customField: {},
 			tag: {
 				create: true,
 				list: true,
@@ -218,5 +220,14 @@ describe('permissions', () => {
 		};
 
 		expect(getResourcePermissions(scopes)).toEqual(permissionRecord);
+	});
+
+	it('ignores scopes of an unknown resource', () => {
+		const scopes = ['unknown:read', 'toString:read', 'workflow:read'] as Scope[];
+
+		const permissions = getResourcePermissions(scopes);
+
+		expect(permissions).toEqual({ ...getResourcePermissions(), workflow: { read: true } });
+		expect(permissions).not.toHaveProperty('unknown');
 	});
 });

@@ -4,12 +4,6 @@ import { nanoid } from 'nanoid';
 import { setContextModuleSettings } from '../../../config/intercepts';
 import { expect, test } from '../../../fixtures/base';
 
-test.use({
-	capability: {
-		env: { N8N_ENABLED_MODULES: 'agents,instance-ai', TEST_ISOLATION: 'agent-chat-description' },
-	},
-});
-
 test.describe(
 	'Agent chat description and message typography',
 	{ annotation: [{ type: 'owner', description: 'Agent' }] },
@@ -20,7 +14,7 @@ test.describe(
 					N8N_EXPERIMENT_OVERRIDES: JSON.stringify({ '125_agents_n8n_chat': 'variant-a' }),
 				},
 			});
-			setContextModuleSettings(n8n.page.context(), {
+			await setContextModuleSettings(n8n.page.context(), {
 				'instance-ai': { enabled: true, setupCompleted: true },
 			});
 		});
@@ -130,6 +124,7 @@ test.describe(
 			const userMessage = transcript.getMessageText(prompt);
 			const toolStep = transcript.getToolStepText(/^Close plan/i);
 			const taskReply = transcript.getTaskSummaryText(reply);
+			await transcript.getWorkGroupToggle().click();
 			await expect(userMessage).toHaveCSS('font-size', '16px');
 			await expect(toolStep).toHaveCSS('font-size', '16px');
 			await expect(taskReply).toHaveCSS('font-size', '16px');

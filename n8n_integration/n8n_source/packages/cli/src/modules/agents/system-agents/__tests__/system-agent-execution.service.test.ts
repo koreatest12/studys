@@ -20,9 +20,15 @@ import { userHasScopes } from '@/permissions.ee/check-access';
 import type { AgentChatAttachmentService } from '../../agent-chat-attachment.service';
 import type { AgentChatExecutionService } from '../../agent-chat-execution.service';
 import type { AgentRunTracingService } from '../../agent-run-tracing.service';
-import type { AgentBackgroundJobService } from '../../background/agent-background-job.service';
+import type {
+	AgentBackgroundJobService,
+	BackgroundJobWithSuspension,
+} from '../../background/agent-background-job.service';
 import type { CloudBrowserAvailabilityService } from '../../cloud-browser/cloud-browser-availability.service';
-import type { CloudBrowserSessionManager } from '../../cloud-browser/cloud-browser-session-manager';
+import type {
+	CloudBrowserJobState,
+	CloudBrowserSessionManager,
+} from '../../cloud-browser/cloud-browser-session-manager';
 import { AgentConversationStateService } from '../../agent-conversation-state.service';
 import { AgentFormattedTurnError } from '../../agent-formatted-turn.error';
 import type { AgentExecutionService } from '../../agent-execution.service';
@@ -171,6 +177,7 @@ function setup(
 		normalizeResumeData: vi.fn((data: unknown) => ({ normalized: data })),
 		isCloudBrowserEnabled: vi.fn(async (_agentId: string) => true),
 		usesSandboxFiles: vi.fn(async () => false),
+		onBackgroundJobCardAnswered: vi.fn(),
 		subAgents: [
 			{
 				id: 'sub-agent-1',
@@ -381,7 +388,11 @@ describe('SystemAgentExecutionService', () => {
 				context.prepared.push(await config.prepare());
 				try {
 					for (const chunk of chunks) {
-						if (chunk.type !== 'message-steered') recorder.record(chunk);
+						if (chunk.type === 'host-event') {
+							recorder.recordHostEvent(chunk.name, chunk.payload, chunk.key);
+						} else if (chunk.type !== 'message-steered') {
+							recorder.record(chunk);
+						}
 						yield chunk;
 					}
 				} finally {
@@ -654,6 +665,66 @@ describe('SystemAgentExecutionService', () => {
 			);
 		});
 
+		it('tells the provider the answer and the card after the job runs on with it', async () => {
+			const { service, backgroundRunner, provider } = setup();
+			const card = { toolName: 'browser_start_session', suspendPayload: { type: 'approval' } };
+			backgroundRunner.resume.mockResolvedValue(card);
+
+			await service.resumeBackgroundJob({
+				user,
+				thread,
+				job: job('sub-agent-1'),
+				toolCallId: 'token-1',
+				resumeData: { approved: true },
+			});
+
+			expect(provider.onBackgroundJobCardAnswered).toHaveBeenCalledWith({
+				user,
+				thread,
+				card,
+				resumeData: { normalized: { approved: true } },
+			});
+			expect(backgroundRunner.resume.mock.invocationCallOrder[0]).toBeLessThan(
+				provider.onBackgroundJobCardAnswered.mock.invocationCallOrder[0],
+			);
+		});
+
+		it('does not tell the provider about an answer that the job refused', async () => {
+			const { service, backgroundRunner, provider } = setup();
+			backgroundRunner.resume.mockRejectedValue(
+				new UserError('This approval is no longer available'),
+			);
+
+			await expect(
+				service.resumeBackgroundJob({
+					user,
+					thread,
+					job: job('sub-agent-1'),
+					toolCallId: 'stale',
+					resumeData: { approved: true },
+				}),
+			).rejects.toThrow();
+			expect(provider.onBackgroundJobCardAnswered).not.toHaveBeenCalled();
+		});
+
+		it('resumes the job also when the provider fails to record the answer', async () => {
+			const { service, backgroundRunner, provider } = setup();
+			backgroundRunner.resume.mockResolvedValue({ toolName: 'tool', suspendPayload: {} });
+			provider.onBackgroundJobCardAnswered.mockImplementation(() => {
+				throw new Error('failed');
+			});
+
+			await expect(
+				service.resumeBackgroundJob({
+					user,
+					thread,
+					job: job('sub-agent-1'),
+					toolCallId: 'token-1',
+					resumeData: { approved: true },
+				}),
+			).resolves.toBeUndefined();
+		});
+
 		it('refuses a job without a sub-agent', async () => {
 			const { service, backgroundRunner } = setup();
 
@@ -702,6 +773,108 @@ describe('SystemAgentExecutionService', () => {
 			);
 		});
 
+		describe('the cloud browser state of a job', () => {
+			const updatedAt = new Date('2026-09-01T10:05:00Z');
+			const working: CloudBrowserJobState = {
+				status: 'working',
+				statusChangedAt: new Date('2026-09-01T10:00:00Z'),
+				hostname: 'github.com',
+			};
+			const inControl: CloudBrowserJobState = { ...working, status: 'userInControl' };
+			const siteApproval = { kind: 'cloud-browser-hostname', hostname: 'example.com' };
+			const otherApproval = { type: 'approval' };
+
+			it.each<{
+				name: string;
+				controlState?: CloudBrowserJobState;
+				suspendPayload?: unknown;
+				expected?: CloudBrowserJobState;
+			}>([
+				{
+					name: 'works since the job resumed after an approval',
+					controlState: working,
+					expected: { ...working, statusChangedAt: updatedAt },
+				},
+				{
+					name: 'works since the agent got control when the job did not change after that',
+					controlState: { ...working, statusChangedAt: new Date('2026-09-01T10:10:00Z') },
+					expected: { ...working, statusChangedAt: new Date('2026-09-01T10:10:00Z') },
+				},
+				{
+					name: 'keeps the time when the user got control, also when the job changed after that',
+					controlState: inControl,
+					expected: inControl,
+				},
+				{
+					name: 'waits for the first site approval, before the browser opens',
+					suspendPayload: siteApproval,
+					expected: {
+						status: 'waitingForApproval',
+						statusChangedAt: updatedAt,
+						hostname: 'example.com',
+					},
+				},
+				{
+					name: 'waits for an open approval also when the user has control',
+					controlState: inControl,
+					suspendPayload: siteApproval,
+					expected: {
+						status: 'waitingForApproval',
+						statusChangedAt: updatedAt,
+						hostname: 'example.com',
+					},
+				},
+				{
+					name: 'uses the site of the browser when the approval names no site',
+					controlState: working,
+					suspendPayload: otherApproval,
+					expected: {
+						status: 'waitingForApproval',
+						statusChangedAt: updatedAt,
+						hostname: 'github.com',
+					},
+				},
+				{
+					name: 'is absent when a job without a browser waits for an approval',
+					suspendPayload: otherApproval,
+				},
+				{ name: 'is absent when a job without a browser runs' },
+			])('$name', async ({ controlState, suspendPayload, expected }) => {
+				const { service, provider, backgroundJobService, cloudBrowserSessions } = setup([
+					textChunk,
+				]);
+				cloudBrowserSessions.getControlState.mockImplementation((threadId) =>
+					threadId === 'job-thread-1' ? controlState : undefined,
+				);
+				const job: BackgroundJobWithSuspension = {
+					id: 'job-1',
+					kind: 'subagent',
+					subAgentId: 'sub-agent-1',
+					childThreadId: 'job-thread-1',
+					title: 'Compare prices',
+					status: 'suspended',
+					createdAt: new Date('2026-09-01T09:59:00Z'),
+					updatedAt,
+					settledAt: null,
+					notifiedAt: null,
+					pauseRequestId: null,
+					planId: null,
+					planTaskId: null,
+					files: null,
+					...(suspendPayload !== undefined && {
+						approval: { toolCallId: 'token-1', runId: 'child-run-1', suspendPayload },
+					}),
+				};
+				backgroundJobService.listCurrentGroupForThread.mockResolvedValue([job]);
+				await service.consume(claimFor(), user, new AbortController().signal, vi.fn());
+				const turn = provider.prepareTurn.mock.calls[0][0];
+
+				await expect(turn.listRunningBackgroundJobs()).resolves.toEqual([
+					{ id: 'job-1', title: 'Compare prices', cloudBrowserState: expected },
+				]);
+			});
+		});
+
 		it('lists no jobs when they cannot be read, so the turn continues', async () => {
 			const { service, provider, backgroundJobService } = setup([textChunk]);
 			backgroundJobService.listCurrentGroupForThread.mockRejectedValue(new Error('db down'));
@@ -709,6 +882,52 @@ describe('SystemAgentExecutionService', () => {
 			const turn = provider.prepareTurn.mock.calls[0][0];
 
 			await expect(turn.listRunningBackgroundJobs()).resolves.toEqual([]);
+		});
+	});
+
+	describe('cancelBackgroundJob', () => {
+		async function setupCancel(outcome: 'cancelled' | 'already-settled') {
+			const { service, provider, backgroundJobService, cloudBrowserSessions } = setup([textChunk]);
+			backgroundJobService.cancel.mockResolvedValue(outcome);
+			backgroundJobService.findJobOfThread.mockResolvedValue(
+				mock<AgentBackgroundJob>({ id: 'job-1', childThreadId: 'job-thread-1' }),
+			);
+			await service.consume(claimFor(), user, new AbortController().signal, vi.fn());
+			const turn = provider.prepareTurn.mock.calls[0][0];
+			return { turn, backgroundJobService, cloudBrowserSessions };
+		}
+
+		it('gives only the outcome when the job had already ended', async () => {
+			const { turn, cloudBrowserSessions } = await setupCancel('already-settled');
+
+			await expect(turn.cancelBackgroundJob('job-1')).resolves.toEqual({
+				outcome: 'already-settled',
+			});
+			expect(cloudBrowserSessions.release).not.toHaveBeenCalled();
+		});
+
+		it('cancels a job without a wake, and waits until its browser is released', async () => {
+			const { turn, backgroundJobService, cloudBrowserSessions } = await setupCancel('cancelled');
+			let released = false;
+			cloudBrowserSessions.release.mockImplementation(async (threadId) => {
+				await new Promise((resolve) => setImmediate(resolve));
+				released = threadId === 'job-thread-1';
+			});
+
+			await expect(turn.cancelBackgroundJob('job-1')).resolves.toEqual({
+				outcome: 'cancelled',
+				jobThreadId: 'job-thread-1',
+			});
+			expect(released).toBe(true);
+			// No `wakeParent` option: the agent already has the outcome.
+			expect(backgroundJobService.cancel).toHaveBeenCalledExactlyOnceWith('thread-1', 'job-1');
+		});
+
+		it('still reports the cancel when the browser cannot be released', async () => {
+			const { turn, cloudBrowserSessions } = await setupCancel('cancelled');
+			cloudBrowserSessions.release.mockRejectedValue(new Error('gateway down'));
+
+			await expect(turn.cancelBackgroundJob('job-1')).resolves.toEqual({ outcome: 'cancelled' });
 		});
 	});
 
@@ -763,6 +982,7 @@ describe('SystemAgentExecutionService', () => {
 
 		const allowedCredentials = {
 			projectId: 'project-1',
+			projectLabel: 'your personal project',
 			credentials: [{ type: 'openAiApi', name: 'OpenAI', secretFields: ['apiKey'] }],
 		};
 
@@ -1071,9 +1291,9 @@ describe('SystemAgentExecutionService', () => {
 			await expect(turn.sessionGrants.load()).resolves.toEqual(new Set(['tool:run']));
 			await turn.sessionGrants.grant('tool:write');
 			await turn.sessionGrants.revoke('tool:run');
-			expect(threadGrants.findKeys).toHaveBeenCalledWith('thread-1');
-			expect(threadGrants.grant).toHaveBeenCalledWith('thread-1', 'tool:write');
-			expect(threadGrants.revoke).toHaveBeenCalledWith('thread-1', 'tool:run');
+			expect(threadGrants.findKeys).toHaveBeenCalledWith('thread-1', {});
+			expect(threadGrants.grant).toHaveBeenCalledWith('thread-1', 'tool:write', {});
+			expect(threadGrants.revoke).toHaveBeenCalledWith('thread-1', 'tool:run', {});
 		});
 
 		it.each([true, false])(

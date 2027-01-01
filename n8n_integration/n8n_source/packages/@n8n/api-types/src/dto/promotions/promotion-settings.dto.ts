@@ -1,47 +1,25 @@
-import {
-	promotionProjectAccessSchema,
-	type PromotionProjectAccessSettings,
-} from '@n8n/permissions';
 import { z } from 'zod';
 
 import { Z } from '../../zod-class';
-
-const ACCESS_OPTIONS =
-	'`instanceAdmins`: only instance owners and admins. `projectAdmins`: also project admins, in their projects. `projectAdminsAndEditors`: also project admins and editors, in their projects.';
-
-const accessSchema = promotionProjectAccessSchema;
-
-const whoCanPromote = accessSchema.meta({
-	description: `Who can promote a project and see its promotion reviews. ${ACCESS_OPTIONS}`,
-});
-const whoCanApprove = accessSchema.meta({
-	description: `Who can see and approve the promotion reviews of a project. ${ACCESS_OPTIONS}`,
-});
-const whoCanApply = accessSchema.meta({
-	description: `Who can apply changes into a project. ${ACCESS_OPTIONS}`,
-});
 
 export const promotionRequireApprovalSchema = z.enum(['whenConfigured', 'alwaysRequired']);
 export type PromotionRequireApproval = z.infer<typeof promotionRequireApprovalSchema>;
 
 const requireApproval = promotionRequireApprovalSchema.meta({
 	description:
-		'Whether a promote needs a review. `whenConfigured`: each Promote environment uses its own review setting. `alwaysRequired`: every promote with a `gitlab` provider pushes a new branch and opens a merge request. A `git` provider has no reviews, so each Promote environment keeps its own setting.',
+		"For GitLab, `whenConfigured` uses each environment's review setting. `alwaysRequired` opens a merge request for every promotion when reviews are on. Generic Git always pushes to the base branch.",
 });
 
 const reviewsEnabled = z.boolean().meta({
 	description:
-		'Whether promotion reviews are on. `false`: every promote pushes to the base branch, whatever the Promote environment and `requireApproval` say. The default is `true`.',
+		'Turn reviews on or off. If off, all promotions push to the base branch regardless of `requireApproval` or environment settings. Defaults to `true`.',
 });
 
 const projectEnvironments = z.boolean().meta({
-	description: 'Whether project environments are on for this instance.',
+	description: 'Whether projects can use their own promotion environments.',
 });
 
 export class PromotionSettingsPublicDto extends Z.class({
-	whoCanPromote,
-	whoCanApprove,
-	whoCanApply,
 	reviewsEnabled,
 	requireApproval,
 	projectEnvironments,
@@ -50,9 +28,6 @@ export class PromotionSettingsPublicDto extends Z.class({
 /** Only the settings to change, so a change never overwrites a newer value of another setting. */
 export class UpdatePromotionSettingsDto extends Z.class(
 	{
-		whoCanPromote: whoCanPromote.optional(),
-		whoCanApprove: whoCanApprove.optional(),
-		whoCanApply: whoCanApply.optional(),
 		reviewsEnabled: reviewsEnabled.optional(),
 		requireApproval: requireApproval.optional(),
 		projectEnvironments: projectEnvironments.optional(),
@@ -60,7 +35,7 @@ export class UpdatePromotionSettingsDto extends Z.class(
 	{ strict: true },
 ) {}
 
-export type PromotionSettings = PromotionProjectAccessSettings & {
+export type PromotionSettings = {
 	reviewsEnabled: boolean;
 	requireApproval: PromotionRequireApproval;
 	projectEnvironments: boolean;

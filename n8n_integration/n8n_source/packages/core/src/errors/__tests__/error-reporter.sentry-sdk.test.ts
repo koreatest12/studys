@@ -9,6 +9,7 @@ import {
 	flush,
 	getClient,
 	getIsolationScope,
+	startInactiveSpan,
 	startSpan,
 } from '@sentry/node';
 import { AxiosError } from 'axios';
@@ -129,6 +130,28 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		]);
 	});
 
+	it('sends no span of a replaced transaction, also when the span ends after the transaction', async () => {
+		const reporter = await initSentry(1, { slowSpanThresholdMs: 0 });
+		const transactions = collectTransactions();
+		const requestWithLateCall = async (name: string, onStart: () => void) => {
+			const lateCall = startSpan({ name, op: 'http.server', forceTransaction: true }, () => {
+				onStart();
+				return startInactiveSpan({ name: `late call of ${name}`, op: 'http.client' });
+			});
+			await flush(1000);
+			lateCall.end();
+			await flush(1000);
+		};
+
+		await requestWithLateCall('replaced', () => reporter.skipActiveTransaction());
+		await requestWithLateCall('normal', () => {});
+
+		expect(transactions.map(({ transaction }) => transaction)).toEqual([
+			'normal',
+			'late call of normal',
+		]);
+	});
+
 	it('adds no Sentry trace headers to outgoing requests in a sampled trace', async () => {
 		await initSentry(1, { eligibleIntegrations: { Http: true }, slowSpanThresholdMs: 0 });
 		const transactions = collectTransactions();
@@ -163,6 +186,9 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 	it('redacts PII, tokens, headers, and URL secrets in emitted error envelopes', async () => {
 		const reporter = await initSentry(0);
 		const events = collectErrorEvents();
+		const threadId = 'thread@example.com';
+		const context = { source: 'instance-ai', threadId, runId: 'run-1' };
+		const tags = { component: 'instance-ai-run', ...context };
 
 		getIsolationScope().clearBreadcrumbs();
 		getIsolationScope().setSDKProcessingMetadata({
@@ -202,11 +228,21 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 					},
 				},
 			),
+			{ tags, extra: context },
 		);
 		await flush(1000);
 
 		expect(events).toHaveLength(1);
 		const [event] = events;
+		expect(JSON.stringify(event)).not.toContain(threadId);
+		expect(event.tags).toMatchObject({
+			component: 'instance-ai-run',
+			threadId: '[REDACTED]',
+			runId: 'run-1',
+		});
+		expect(tags.threadId).toBe(threadId);
+		expect(context.threadId).toBe(threadId);
+
 		// Exclude stacktrace source-context lines (which quote this test file's own source).
 		const serializedWithoutContextLines = JSON.stringify({
 			...event,
@@ -249,6 +285,9 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		);
 		expect(event.request?.headers).toBeUndefined();
 		expect(event.extra).toEqual({
+			source: 'instance-ai',
+			threadId: '[REDACTED]',
+			runId: 'run-1',
 			headers: {
 				Authorization: '[REDACTED]',
 				Cookie: '[REDACTED]',
@@ -314,6 +353,59 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		expect(httpBreadcrumb?.data?.['url.query']).toContain('sig=[Filtered]');
 	});
 
+	const prefix = 'step '.repeat(97); // 485 characters
+	it.each([
+		{
+			case: 'an email across the SDK length limit',
+			message: `${prefix}boundary-user@example.com`,
+			expected: `${prefix}[REDACTED]`,
+		},
+		{
+			case: 'a message above the redaction limit',
+			message: 'x'.repeat(2_001),
+			expected: '[REDACTED]',
+		},
+		{
+			case: 'a clean message',
+			message: 'Database connection failed',
+			expected: 'Database connection failed',
+		},
+	])('reports one HTTP 500 with $case', async ({ message, expected }) => {
+		const reporter = await initSentry(0);
+		const events = collectErrorEvents();
+		const error = new InternalServerError(message);
+		const originalStack = error.stack;
+
+		reporter.error(error);
+		await flush(1000);
+
+		expect(events).toHaveLength(1);
+		const exception = events[0].exception?.values?.[0];
+		expect(exception?.value).toBe(expected);
+		expect(exception?.stacktrace?.frames?.length).toBeGreaterThan(0);
+		expect(error.message).toBe(message);
+		expect(error.stack).toBe(originalStack);
+		expect(error.httpStatusCode).toBe(500);
+	});
+
+	it('redacts an email across the SDK length limit in a linked cause', async () => {
+		const reporter = await initSentry(0);
+		const events = collectErrorEvents();
+		const message = `${prefix}boundary-user@example.com`;
+		const cause = new Error(message);
+		const error = new UnexpectedError('outer', { cause });
+
+		reporter.error(error);
+		await flush(1000);
+
+		expect(events).toHaveLength(1);
+		expect(events[0].exception?.values).toMatchObject([
+			{ mechanism: { source: 'cause' }, value: `${prefix}[REDACTED]` },
+			{ value: 'outer' },
+		]);
+		expect(cause.message).toBe(message);
+	});
+
 	it('preserves message, stack frames, and safe tags/extra for a clean 5xx UnexpectedError', async () => {
 		const reporter = await initSentry(0);
 		const events = collectErrorEvents();
@@ -331,7 +423,7 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		reporter.error(
 			new UnexpectedError('Failed to persist workflow execution', {
 				extra: { workflowId, executionUrl, statusCode: 500 },
-				tags: { component: 'runner' },
+				tags: { component: 'runner', credentialType: 'googleOAuth2Api' },
 			}),
 		);
 		await flush(1000);
@@ -343,6 +435,7 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		expect(event.request?.url).toBe(`https://app.example.com/rest/workflows/${workflowId}/run`);
 		expect(event.tags).toMatchObject({
 			component: 'runner',
+			credentialType: 'googleOAuth2Api',
 			packageName: 'core',
 			server_type: 'main',
 		});
@@ -351,16 +444,8 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 
 	it('produces zero before_send drops for filtered and duplicate errors while still sending genuine 5xx errors', async () => {
 		const reporter = await initSentry(0);
-		const client = getClient();
-		expect(client).toBeDefined();
-
-		const droppedSpy = vi.spyOn(client!, 'recordDroppedEvent');
-		const capturedEvents: ErrorEvent[] = [];
-		client!.on('beforeEnvelope', ([, items]) => {
-			for (const [header, item] of items) {
-				if (header.type === 'event') capturedEvents.push(item as ErrorEvent);
-			}
-		});
+		const droppedSpy = vi.spyOn(getClient()!, 'recordDroppedEvent');
+		const capturedEvents = collectErrorEvents();
 
 		// Filtered errors must never enter Sentry or trigger before_send drops
 		reporter.error(new UserError('Invalid input'));
@@ -374,13 +459,31 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		}
 
 		// Genuine 500 error must be sent and not dropped by beforeSend
-		reporter.error(new InternalServerError('Database crash'));
+		reporter.error(new InternalServerError('Database crash'), {
+			tags: {
+				component: 'instance-ai-run',
+				source: 'instance-ai',
+				threadId: 'thread-1',
+				runId: 'run-1',
+			},
+			shouldIsolate: true,
+		});
 
 		await flush(1000);
 
 		const beforeSendDrops = droppedSpy.mock.calls.filter(([reason]) => reason === 'before_send');
 		expect(beforeSendDrops).toHaveLength(0);
 		expect(capturedEvents).toHaveLength(2);
+		const reports = capturedEvents.filter(
+			(event) => event.exception?.values?.[0]?.value === 'Database crash',
+		);
+		expect(reports).toHaveLength(1);
+		expect(reports[0].tags).toMatchObject({
+			component: 'instance-ai-run',
+			source: 'instance-ai',
+			threadId: 'thread-1',
+			runId: 'run-1',
+		});
 	});
 
 	it('allows a subsequent error with the same stack when beforeSendFilter drops the first one', async () => {
@@ -388,15 +491,7 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 			beforeSendFilter: (_event, { originalException }) =>
 				originalException instanceof Error && originalException.message.includes('ignore-me'),
 		});
-		const client = getClient();
-		expect(client).toBeDefined();
-
-		const capturedEvents: ErrorEvent[] = [];
-		client!.on('beforeEnvelope', ([, items]) => {
-			for (const [header, item] of items) {
-				if (header.type === 'event') capturedEvents.push(item as ErrorEvent);
-			}
-		});
+		const capturedEvents = collectErrorEvents();
 
 		const makeError = (msg: string) => new UnexpectedError(msg);
 		const [droppedError, keptError] = ['ignore-me: task 1', 'real-bug: task 2'].map((msg) =>
@@ -410,5 +505,6 @@ describe('ErrorReporter with the real Sentry SDK', () => {
 		reporter.error(keptError);
 		await flush(1000);
 		expect(capturedEvents).toHaveLength(1);
+		expect(capturedEvents[0].exception?.values?.[0]?.value).toBe('real-bug: task 2');
 	});
 });

@@ -464,10 +464,11 @@ const knowledgeUploadClientFailureReason = z.enum([
 	'total_limit',
 ]);
 
-/** A collection also checks names before it sends the files. */
+/** A collection also checks names, and the storage left of the agents that use it, before it sends the files. */
 const knowledgeCollectionUploadClientFailureReason = z.enum([
 	...knowledgeUploadClientFailureReason.options,
 	'duplicate_name',
+	'agent_total_limit',
 ]);
 
 /** Upload checks that the server makes. `unknown` covers every other error. */
@@ -476,6 +477,7 @@ const knowledgeUploadServerFailureReason = z.enum([
 	'file_size',
 	'too_many_files',
 	'total_limit',
+	'agent_total_limit',
 	'duplicate_name',
 	'pdf_no_text',
 	'invalid_file_name',
@@ -512,9 +514,16 @@ const knowledgeUploadedFile = z.object({
 		.describe('Size of the original file, not of the stored text extracted from a PDF'),
 });
 
+const testChatThreadId = z
+	.string()
+	.describe(
+		'ID of the test chat: the thread_id of its "Agent session started" event. A test chat has the same value on "Agent test run started", "Agent test run turn finished" and "Agent test request simulated", also for a request of a sub-agent. Absent on rows before TRUST-1615',
+	);
+
 /** The properties of each simulated test chat request, whoever answered it. */
 const simulatedTestRequest = {
 	agent_id: z.string(),
+	thread_id: testChatThreadId,
 	user_id: z.string().describe('The user who runs the test chat'),
 	vendor: z
 		.string()
@@ -525,6 +534,12 @@ const simulatedTestRequest = {
 		.optional()
 		.describe('The node that sent the request. Absent for MCP and web search requests'),
 	protocol: z.enum(['http', 'mcp', 'web_search']),
+	world_lost_reason: z
+		.enum(['world_store_unavailable', 'world_missing', 'world_restore_failed'])
+		.optional()
+		.describe(
+			'Set only on the first answered request after the test chat lost the world of its earlier turns and started a new, empty one. Absent after a reset that the user asked for. world_store_unavailable: the store of saved worlds (Redis) did not answer. world_missing: the world expired, the store evicted it, or the instance restarted. world_restore_failed: the saved world was found but could not be opened again',
+		),
 };
 
 export const AGENTS_TELEMETRY = defineTelemetryEvents({
@@ -905,6 +920,12 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 			run_type: agentRunType,
 			turn_status: z.enum(['succeeded', 'failed']),
 			...agentSessionMetrics,
+			worker_turn_count: z
+				.number()
+				.optional()
+				.describe(
+					'Turns of turn_count that ran on an agent worker in queue mode. The rest ran on a main instance. Absent when no turn ran on a worker',
+				),
 			counts_by_source: z
 				.record(agentRunSource, z.object(agentSessionMetrics))
 				.optional()
@@ -1457,10 +1478,18 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 	USER_STARTED_ADDING_AGENT_TOOL: {
 		name: 'User started adding agent tool',
 		description:
-			'The user started adding an available tool manually by connecting it or creating a workflow.',
+			'The user started adding an available tool, by connecting it, creating a workflow, or accepting the Gateway credits card of an empty Agent. The card sends one event for each offered tool.',
 		properties: z.object({
-			tool_type: z.enum(['custom', 'workflow', 'node']),
-			source: z.literal('manual'),
+			tool_type: z
+				.enum(['custom', 'workflow', 'node', 'gateway_action'])
+				.describe(
+					'Kind of tool. `gateway_action` is a Gateway credits action, such as Read web page. Other MCP servers send no event',
+				),
+			source: z
+				.enum(['manual', 'gateway_credits_card'])
+				.describe(
+					'`manual` is the tools window. `gateway_credits_card` is the card of an empty Agent in the experiment 171_gateway_credits_adoption_nudges',
+				),
 			agent_id: optionalAgentId,
 		}),
 	},
@@ -1521,6 +1550,7 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 					'hitl-response',
 					'background-task-signal',
 					'background-task',
+					'wakeup',
 				])
 				.describe('Selected timeline item kind. Does not include item content.'),
 			push_ref: pushRef,
@@ -2035,6 +2065,10 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 			'A test chat stored its test marker before its first turn ran, so the chat runs against a simulated world (safe testing). Fires once per test chat. The tool counts describe the agent tools at that moment.',
 		properties: z.object({
 			...agentActorIdentity,
+			thread_id: testChatThreadId,
+			source: agentRunSource.describe(
+				'Source of the turn that started the test chat, with the values of source on "Agent session started". chat: a person in the preview chat, also for a schedule test. instance-ai: the test tool of the n8n Assistant. unknown: the turn had no source. Absent on rows before TRUST-1615',
+			),
 			backend: safeTestingBackend,
 			world_opened: z.boolean().describe('False when the simulator was missing or failed to start'),
 			simulated_tool_count: z.number().int(),
@@ -2048,6 +2082,10 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 			'One turn of a test chat (safe testing) ended. Counts the simulated tool calls of the turn by route, reason and evidence. Live turns do not fire it.',
 		properties: z.object({
 			...agentActorIdentity,
+			thread_id: testChatThreadId,
+			source: agentRunSource.describe(
+				'Source of this turn, which can differ from the source that started the test chat. chat: a person in the preview chat, also for a schedule test. instance-ai: the test tool of the n8n Assistant. mcp: an MCP client that continued the test chat. A turn that resumes after an approval in the preview chat, or after a workflow tool, has the source of the turn that it resumes. unknown: the turn had no source. Absent on rows before TRUST-1615',
+			),
 			backend: safeTestingBackend,
 			status: z
 				.enum(['completed', 'suspended', 'failed', 'cancelled'])
@@ -2158,7 +2196,7 @@ export const AGENTS_TELEMETRY = defineTelemetryEvents({
 	AGENT_TEST_REQUEST_SIMULATED: {
 		name: 'Agent test request simulated',
 		description:
-			'A tool of an agent test chat that uses the AI Gym sent one request, and the Gym answered it, or the LLM mock made up the reply in place of the Gym. Fires once for each answered request, so one tool call can send more than one event. A reply of the LLM mock always carries a fallback_reason. The fallback rate of a vendor or node type is the share of its events with served_by llm-mock. When the Gym did not load, each request of the chat sends an event with served_by llm-mock and fallback_reason gym_not_loaded. Not sent for a test chat whose simulator is the LLM mock. Never carries the request, the reply, the URL or the host.',
+			'A tool of an agent test chat that uses the AI Gym sent one request, and the Gym answered it, or the LLM mock made up the reply in place of the Gym. Fires once for each answered request, so one tool call can send more than one event. An MCP tool sends an event only for its tools/call request, not for the requests that list the tools of the server. A reply of the LLM mock always carries a fallback_reason. The fallback rate of a vendor or node type is the share of its events with served_by llm-mock. When the Gym did not load, each request of the chat sends an event with served_by llm-mock and fallback_reason gym_not_loaded. The first answered request after the chat lost its world carries a world_lost_reason. Not sent for a test chat whose simulator is the LLM mock. Never carries the request, the reply, the URL or the host.',
 		properties: z.discriminatedUnion('served_by', [
 			z
 				.object({

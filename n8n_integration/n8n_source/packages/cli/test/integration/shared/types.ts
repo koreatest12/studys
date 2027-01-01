@@ -69,10 +69,12 @@ type EndpointGroup =
 	| 'test-webhooks'
 	| 'type-availability-policies'
 	| 'execution-limits'
-	| 'mcp-servers';
+	| 'mcp-servers'
+	| 'custom-fields';
 
 type ModuleName =
 	| 'inbox'
+	| 'otel'
 	| 'insights'
 	| 'external-secrets'
 	| 'community-packages'
@@ -98,7 +100,8 @@ type ModuleName =
 	| 'scim'
 	| 'skills'
 	| 'execution-ledger'
-	| 'execution-limits';
+	| 'execution-limits'
+	| 'custom-fields';
 
 export interface SetupProps {
 	endpointGroups?: EndpointGroup[];
@@ -107,8 +110,6 @@ export interface SetupProps {
 	modules?: ModuleName[];
 	/** Override the default test timeout (ms) for the shared `beforeAll` setup hook. */
 	setupTimeout?: number;
-	/** Reuse the bound HTTP server across agents. */
-	reuseServer?: boolean;
 }
 
 export type SuperAgentTest = TestAgent;

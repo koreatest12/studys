@@ -63,7 +63,7 @@ import {
 	CLOUD_BROWSER_TOOLKIT_TOOL_NAMES,
 	CLOUD_BROWSER_USER_CONTROL_TIMEOUT_MS,
 } from './cloud-browser.constants';
-import { registrableDomainOf } from './registrable-domain';
+import { hostnameOf, registrableDomainOf } from './registrable-domain';
 import { getRunOperationContext } from '../utils/run-operation-context';
 
 const CAPTURE_SECRET_TOOL_NAME = 'browser_capture_secret';
@@ -317,12 +317,20 @@ export async function createCloudBrowserTools({
 		resources: AffectedResource[],
 	) => {
 		const policy = await siteApprovalPolicy();
+		const loginSite = sessions.savedLoginDomain(threadId);
 		for (const { kind, resource: hostname, description } of resources) {
 			// Only hostnames are checked here, so a call that touches anything else does not run.
 			if (kind !== 'host') return errorResult(UNSUPPORTED_RESOURCE_MESSAGE);
 			if (hostname === NO_HOSTNAME) return errorResult(NO_HOST_MESSAGE);
 			if (policy === 'blocked') return errorResult(BLOCKED_BY_ADMIN_MESSAGE);
-			if (policy === 'always_allow') continue;
+			// A session that uses a saved login acts as the user, so it asks before it goes to a
+			// different site, also when the policy allows every site.
+			if (
+				policy === 'always_allow' &&
+				(!loginSite || (await registrableDomainOf(hostname)) === loginSite)
+			) {
+				continue;
+			}
 			if (sessions.isHostnameAllowed(threadId, hostname)) continue;
 			if (ctx.approvalContext?.approvedKeys.has(hostnameGrantKey(hostname))) continue;
 			return await ctx.suspend(
@@ -475,7 +483,7 @@ export async function createCloudBrowserTools({
 					{
 						type: 'approval',
 						toolName: CLOUD_BROWSER_CREATE_CREDENTIAL_TOOL_NAME,
-						displayName: 'Create credential',
+						displayName: `Create credential in ${allowed.projectLabel}`,
 						description: credentialCardDescription(name, type, sourceHostnames),
 						// The chat shows `args` to the user, so they see each value that is not secret.
 						args: { name, type, data, resolveData },
@@ -905,7 +913,7 @@ function kindOf(value: unknown): string {
 
 /** Names the credential and the sites that its secrets came from, so the user can check them. */
 function credentialCardDescription(name: string, type: string, sourceHostnames: string[]): string {
-	const credential = `${name} (${type})`;
+	const credential = `"${name}" (${type})`;
 	return sourceHostnames.length > 0
 		? `${credential}, with a secret from ${sourceHostnames.join(', ')}`
 		: credential;
@@ -1007,12 +1015,6 @@ function windowChangeNote({ type, pageId }: CloudBrowserWindowChange, pageUrl?: 
 		`If you do not need it, close it with browser_tab_close and pageId "${pageId}". ` +
 		'When it closes, the tools act on the previous window again.'
 	);
-}
-
-/** The hostname of a page URL, or nothing when the URL has none. */
-function hostnameOf(pageUrl: string | undefined): string | undefined {
-	if (!pageUrl || !URL.canParse(pageUrl)) return undefined;
-	return new URL(pageUrl).hostname || undefined;
 }
 
 /** Like the browser location, the note goes first in the structured content, to stay visible when a large page is cut. */

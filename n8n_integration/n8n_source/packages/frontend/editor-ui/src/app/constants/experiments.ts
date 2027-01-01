@@ -9,6 +9,8 @@ import {
 	INSTANCE_AI_SETUP_PANEL_FLAG,
 	RECOMMENDED_SKILLS_FLAG,
 	RECOMMENDED_SKILLS_VARIANTS,
+	SKILLS_DISCOVER_ENABLED_VARIANT,
+	SKILLS_DISCOVER_FLAG,
 	WORKFLOWS_IN_SKILLS_FLAG,
 	UNPUBLISHED_WORKFLOWS_REMINDER_FLAG,
 } from '@n8n/api-types';
@@ -171,10 +173,6 @@ export const INSTANCE_AI_CLOUD_BROWSER_EXPERIMENT = createExperiment(
 	INSTANCE_AI_CLOUD_BROWSER_FLAG,
 );
 
-export const SURFACE_ASSISTANT_ON_WORKFLOW_ERROR_EXPERIMENT = createExperiment(
-	'119_surface_assistant_on_workflow_error',
-);
-
 export const WORKFLOW_PREVIEWS_ABOVE_ASSISTANT_EXPERIMENT = createExperiment(
 	'124_workflow_previews_above_assistant',
 );
@@ -208,6 +206,11 @@ export const PREFERENCES_EMPTY_STATE_EXPERIMENT = createExperiment('127_preferen
 	assistant: 'assistant',
 });
 
+export const SKILLS_DISCOVER_EXPERIMENT = createExperiment(SKILLS_DISCOVER_FLAG, {
+	control: 'control',
+	variant: SKILLS_DISCOVER_ENABLED_VARIANT,
+});
+
 export const RECOMMENDED_SKILLS_EXPERIMENT = createExperiment(
 	RECOMMENDED_SKILLS_FLAG,
 	RECOMMENDED_SKILLS_VARIANTS,
@@ -227,7 +230,10 @@ export const MCP_PREFERENCES_ENTRY_POINTS_EXPERIMENT = createExperiment(
 
 export const AGENTS_INVOCATION_STEP_EXPERIMENT = createExperiment('153_agents_invocation_step');
 
-/** A/B test. The `test` arm runs agent test chats safely: sends and changes are held. */
+/**
+ * Runs agent test chats safely: sends and changes are held. The flag can be a boolean or an A/B
+ * test. Read it with `useAgentSafeTestingFlag`, which accepts `true` and the `test` arm.
+ */
 export const AGENT_SAFE_TESTING_EXPERIMENT = createExperiment(AGENT_SAFE_TESTING_FLAG, {
 	control: 'control',
 	test: AGENT_SAFE_TESTING_TEST_VARIANT,
@@ -334,6 +340,8 @@ export const CLARIFY_PUBLISHING_EXPERIMENT = createExperiment('169_clarify_publi
 });
 // EOF Experiment cleanup
 
+export const FORCE_FIRST_WORKFLOW_EXPERIMENT = createExperiment('151_force_first_workflow');
+
 export const EXPERIMENTS_TO_TRACK = [
 	GATEWAY_CREDITS_ADOPTION_NUDGES_EXPERIMENT.name,
 	GATEWAY_CREDITS_TOP_UP_NUDGES_EXPERIMENT.name,
@@ -341,6 +349,7 @@ export const EXPERIMENTS_TO_TRACK = [
 	AGENT_TRIGGER_REDESIGN_EXPERIMENT.name,
 	AGENT_CAPABILITIES_SUBSECTIONS_EXPERIMENT.name,
 	CUSTOM_MCP_SERVERS_EXPERIMENT.name,
+	FORCE_FIRST_WORKFLOW_EXPERIMENT.name,
 	// Experiment cleanup (123_surface_mcp_to_claude_trial_users)
 	MCP_DISCOVERY_EXPERIMENT.name,
 	// EOF Experiment cleanup
@@ -376,6 +385,7 @@ export const EXPERIMENTS_TO_TRACK = [
 	TRIAL_INTRO_MODAL_EXPERIMENT.name,
 	PREFERENCES_EMPTY_STATE_EXPERIMENT.name,
 	RECOMMENDED_SKILLS_EXPERIMENT.name,
+	SKILLS_DISCOVER_EXPERIMENT.name,
 	MCP_PREFERENCES_ENTRY_POINTS_EXPERIMENT.name,
 	INLINE_AGENTS_EXPERIMENT.name,
 	INSTANCE_AI_FREE_NUDGE_EXPERIMENT.name,

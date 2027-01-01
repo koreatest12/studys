@@ -72,6 +72,7 @@ import '@/controllers/security-settings.controller';
 import '@/controllers/public-api-rate-limit-settings.controller';
 import '@/credentials/credentials.controller';
 import '@/credentials/credential-options.controller';
+import '@/credentials/gateway-credits-backup.controller';
 import '@/events/events.controller';
 import '@/executions/executions.controller';
 import '@/node-execution/ephemeral-node-executor';
@@ -200,7 +201,7 @@ export class Server extends AbstractServer {
 	async configure(): Promise<void> {
 		if (this.globalConfig.endpoints.metrics.enable) {
 			const { PrometheusMetricsService } = await import('@/metrics/prometheus/index.js');
-			Container.get(PrometheusMetricsService).init(this.app);
+			await Container.get(PrometheusMetricsService).init(this.app);
 		}
 
 		const { frontendService } = this;

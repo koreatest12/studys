@@ -147,7 +147,12 @@ const credentialUnresolvedIssueSchema = z
 		type: z.literal('credential-unresolved'),
 		kind: z.enum(['not_found', 'unknown_type', 'source_not_found', 'type_mismatch']),
 		reason: z
-			.enum(['not-on-instance', 'access-required', 'incompatible-usage-scope'])
+			.enum([
+				'not-on-instance',
+				'access-required',
+				'incompatible-usage-scope',
+				'used-in-several-projects',
+			])
 			.optional()
 			.meta(credentialUnresolvedFieldDocs.reason),
 		sourceId: z.string(),
@@ -528,7 +533,7 @@ export const importBlockingIssueSchema = z
 			(issue.kind === 'task-id') === (issue.sourceTaskId !== undefined),
 		{
 			path: ['sourceTaskId'],
-			message: 'Task ID conflicts require sourceTaskId. Other conflicts must omit it.',
+			error: 'Task ID conflicts require sourceTaskId. Other conflicts must omit it.',
 		},
 	)
 	.meta({ id: 'ImportBlockingIssue' });

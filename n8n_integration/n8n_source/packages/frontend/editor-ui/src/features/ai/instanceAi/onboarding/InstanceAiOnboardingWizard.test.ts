@@ -1555,6 +1555,47 @@ describe('InstanceAiOnboardingWizard', () => {
 		await waitFor(() => expect(emitted().advance).toEqual([[]]), { timeout: 2500 });
 	});
 
+	it('requires an explicit choice before it verifies and enables model provider search', async () => {
+		const { pinia, store } = setupStore({ searchNativeAvailable: true });
+		vi.mocked(store.verifySearch).mockResolvedValue({ ok: true });
+		const { findByTestId, getByTestId, getByText, queryByTestId } = renderWizard({
+			pinia,
+			props: { step: 'search' },
+		});
+
+		const native = await findByTestId('assistant-search-native');
+		expect(native).toContainElement(getByText('settings.n8nAgent.search.recommended'));
+		expect(getByTestId('wizard-primary')).toBeDisabled();
+		await userEvent.click(native);
+		expect(queryByTestId('assistant-search-value')).not.toBeInTheDocument();
+		await userEvent.click(getByTestId('wizard-primary'));
+
+		await waitFor(() => expect(store.save).toHaveBeenCalledWith(false));
+		expect(store.verifySearch).toHaveBeenCalledWith({ native: true });
+		expect(store.setField).toHaveBeenCalledWith('searchNative', true);
+		expect(store.setPermission).toHaveBeenCalledWith('webSearch', 'always_allow');
+		expect(store.setField).not.toHaveBeenCalledWith('searchConnection', expect.anything());
+	});
+
+	it.each(['proxyEnabled', 'cloudManaged'])('hides model provider search with %s', async (flag) => {
+		const { pinia } = setupStore({ searchNativeAvailable: true });
+		useSettingsStore().moduleSettings = { 'instance-ai': { [flag]: true } } as never;
+		const { findByTestId, queryByTestId } = renderWizard({ pinia, props: { step: 'search' } });
+
+		expect(await findByTestId('assistant-search-disabled')).toBeVisible();
+		expect(queryByTestId('assistant-search-native')).not.toBeInTheDocument();
+	});
+
+	it('keeps a saved decision to disable search when model provider search is available', async () => {
+		const { pinia } = setupStore({ searchDisabled: true, searchNativeAvailable: true });
+		const { findByRole, getByRole } = renderWizard({ pinia, props: { step: 'search' } });
+
+		expect(
+			await findByRole('radio', { name: 'instanceAi.onboarding.search.disable' }),
+		).toBeChecked();
+		expect(getByRole('radio', { name: 'instanceAi.onboarding.search.native' })).not.toBeChecked();
+	});
+
 	it('records disabled web search and advances without a verification message', async () => {
 		const { pinia, store } = setupStore();
 		const { emitted, findByTestId, findByText, getByTestId, queryByTestId } = renderWizard({
@@ -1591,7 +1632,7 @@ describe('InstanceAiOnboardingWizard', () => {
 	});
 
 	it('accepts environment-managed search without sending or saving credentials', async () => {
-		const { pinia, store } = setupStore({ searchEnvConfigured: true });
+		const { pinia, store } = setupStore({ searchEnvConfigured: true, searchNativeAvailable: true });
 		const { emitted, findByText, getByTestId, queryByTestId } = renderWizard({
 			pinia,
 			props: { step: 'search' },
@@ -1657,6 +1698,28 @@ describe('InstanceAiOnboardingWizard', () => {
 		expect(emitted().advance).toBeUndefined();
 	});
 
+	it('keeps the search step open when the provider rejects the credential', async () => {
+		const { pinia, store } = setupStore();
+		vi.mocked(store.verifySearch).mockResolvedValue({ ok: false, failure: 'unauthorized' });
+		const { emitted, findByTestId, getByTestId } = renderWizard({
+			pinia,
+			props: { step: 'search' },
+		});
+
+		await fireEvent.click(await findByTestId('assistant-search-brave'));
+		await fireEvent.update(inputFor(getByTestId('assistant-search-value')), 'invalid-key');
+		await fireEvent.click(getByTestId('wizard-primary'));
+
+		await waitFor(() =>
+			expect(getByTestId('assistant-verification-error')).toHaveTextContent(
+				'instanceAi.onboarding.verification.unauthorized',
+			),
+		);
+		expect(getByTestId('assistant-search-brave')).toBeVisible();
+		expect(store.save).not.toHaveBeenCalled();
+		expect(emitted().advance).toBeUndefined();
+	});
+
 	it('selects and assigns an existing Brave Search credential in settings', async () => {
 		const { pinia, store } = setupStore();
 		store.$patch({
@@ -1695,6 +1758,14 @@ describe('InstanceAiOnboardingWizard', () => {
 
 		expect(await findByTestId('assistant-model-provider')).toBeVisible();
 		expect(queryByTestId('assistant-existing-credential')).toBeNull();
+	});
+
+	it('locks environment search in the setup summary', async () => {
+		const { pinia } = setupStore({ searchEnvConfigured: true });
+		const { findByText } = renderWizard({ pinia, props: { step: 'done' } });
+
+		expect((await findByText('instanceAi.onboarding.search.label')).closest('button')).toBeNull();
+		expect(await findByText('instanceAi.onboarding.env.title')).toBeVisible();
 	});
 
 	it('opens summary rows for editing and completes from the done step', async () => {

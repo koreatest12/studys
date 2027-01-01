@@ -52,6 +52,12 @@ export interface SimulationBackend {
 	saveWorld?(worldId: string): Promise<string | undefined>;
 
 	/**
+	 * Whether a world that this backend opens now keeps state, so that a chat can lose it.
+	 * Optional: a backend with `saveWorld` and without this method always keeps state.
+	 */
+	worldsKeepState?(): Promise<boolean>;
+
+	/**
 	 * Opens a world from the parsed value of `saveWorld`, under the same world ID. The world then answers
 	 * as the saved world did. An older copy of the world that this main still holds closes first.
 	 * `input` is the chat input that `openWorld` gets, so a restored world knows the agent and the
@@ -75,9 +81,24 @@ export interface OpenWorldInput extends SimulatorScope {
 	ownerId: string;
 	testChatId: string;
 	agent: SimulatedAgent;
+	/**
+	 * Aborts when the turn that opens the world stops. Then `openWorld` rejects and spends no more
+	 * model tokens. The signal is for the open only: a world lives longer than the turn.
+	 */
+	signal?: AbortSignal;
 	/** Can seed the world. */
 	firstMessage: string;
+	/** Set when this world replaces a world of earlier turns that the chat lost. */
+	lostWorld?: WorldLostReason;
 }
+
+/**
+ * Why a test chat lost the world of its earlier turns, so that it runs on a new, empty world.
+ * - `world_store_unavailable`: the store of saved worlds did not answer, for example Redis is down.
+ * - `world_missing`: the world expired, the store evicted it, or the instance restarted.
+ * - `world_restore_failed`: the saved world was found, but this main could not open it again.
+ */
+export type WorldLostReason = 'world_store_unavailable' | 'world_missing' | 'world_restore_failed';
 
 export interface SimulationWorld {
 	readonly worldId: string;
@@ -158,6 +179,11 @@ export interface ToolCallContext {
 	actionMode?: ToolActionMode;
 	/** Aborts when the run stops, so a backend can stop waiting on (and paying for) a reply. */
 	signal?: AbortSignal;
+	/**
+	 * Set for a lookup of node settings, for example the items of a dropdown in the editor. Answer
+	 * it from the state of the world only. Do not make up a reply, and do not count it as a call.
+	 */
+	lookup?: boolean;
 }
 
 export type SimulatedReply =

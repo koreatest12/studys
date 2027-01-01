@@ -294,6 +294,7 @@ describe('CloudBrowserSessionManager', () => {
 	it('keeps the credentials of a run, with no session, until the run ends', async () => {
 		const allowed = {
 			projectId: 'project-1',
+			projectLabel: 'your personal project',
 			credentials: [{ type: 'openAiApi', name: 'OpenAI', secretFields: ['apiKey'] }],
 		};
 		manager.setAllowedCredentials('thread-1', allowed);
@@ -747,6 +748,22 @@ describe('CloudBrowserSessionManager', () => {
 				proxyCountry: 'DE',
 				usesSavedLogin: 'github.com',
 			});
+		});
+
+		it('tells the site of the saved login that the session uses', async () => {
+			createBrowserTools.mockReturnValue(fakeToolkit().toolkit);
+
+			await manager.start(scope, withSavedLogin, loginHooks(allowAll));
+
+			expect(manager.savedLoginDomain(scope.threadId)).toBe('github.com');
+		});
+
+		it('tells no saved login for a session that signs in with a new login profile', async () => {
+			createBrowserTools.mockReturnValue(fakeToolkit().toolkit);
+
+			await manager.start(scope, { loginDomain: 'github.com' }, loginHooks(allowAll));
+
+			expect(manager.savedLoginDomain(scope.threadId)).toBeUndefined();
 		});
 
 		it('opens with a new login profile when the session that ends deletes the saved login', async () => {
@@ -1362,6 +1379,81 @@ describe('CloudBrowserSessionManager', () => {
 			expect(await manager.getLiveView('thread-1', 'user-1')).toMatchObject({
 				userInControl: false,
 			});
+		});
+
+		it.each<[string, (m: CloudBrowserSessionManager) => void, string]>([
+			[
+				'the agent asks the user to sign in',
+				(m) => m.requestUserTakeover('thread-1', { isLoginRequest: true }),
+				'waitingForSignIn',
+			],
+			[
+				'the agent asks the user for something else',
+				(m) => m.requestUserTakeover('thread-1'),
+				'waitingForUserAction',
+			],
+			[
+				'the user takes over without a request',
+				(m) => m.giveControlToUser('thread-1', 'user-1'),
+				'userInControl',
+			],
+		])(
+			'says what the browser waits for, where and since when, after %s',
+			async (_, act, status) => {
+				vi.setSystemTime(new Date('2026-09-01T10:00:00Z'));
+				createBrowserTools.mockReturnValue(fakeToolkit().toolkit);
+				await manager.start(scope);
+				expect(manager.getControlState('thread-1')).toEqual({
+					status: 'working',
+					statusChangedAt: new Date('2026-09-01T10:00:00Z'),
+					hostname: 'github.com',
+				});
+
+				vi.setSystemTime(new Date('2026-09-01T10:05:00Z'));
+				act(manager);
+
+				expect(manager.getControlState('thread-1')).toEqual({
+					status,
+					statusChangedAt: new Date('2026-09-01T10:05:00Z'),
+					hostname: 'github.com',
+				});
+			},
+		);
+
+		it('does not read the pages that the user opens while they have control', async () => {
+			vi.setSystemTime(new Date('2026-09-01T10:00:00Z'));
+			const { toolkit, adapter } = fakeToolkit();
+			createBrowserTools.mockReturnValue(toolkit);
+			await manager.start(scope);
+			manager.giveControlToUser('thread-1', 'user-1');
+			adapter.getPageUrl = () => 'https://private.example.com/inbox';
+
+			// The agent asks for a sign-in while the user already has control.
+			vi.setSystemTime(new Date('2026-09-01T10:05:00Z'));
+			manager.requestUserTakeover('thread-1', { isLoginRequest: true });
+			expect(manager.getControlState('thread-1')).toEqual({
+				status: 'waitingForSignIn',
+				statusChangedAt: new Date('2026-09-01T10:05:00Z'),
+				hostname: 'github.com',
+			});
+
+			vi.setSystemTime(new Date('2026-09-01T10:10:00Z'));
+			manager.returnControlToAgent('thread-1');
+			expect(manager.getControlState('thread-1')).toEqual({
+				status: 'working',
+				statusChangedAt: new Date('2026-09-01T10:10:00Z'),
+				hostname: 'private.example.com',
+			});
+		});
+
+		it('gives no state without a session', async () => {
+			createBrowserTools.mockReturnValue(fakeToolkit().toolkit);
+			expect(manager.getControlState('thread-1')).toBeUndefined();
+
+			await manager.start(scope);
+			await manager.release('thread-1');
+
+			expect(manager.getControlState('thread-1')).toBeUndefined();
 		});
 
 		it('gives no control to the user of a thread without a session', () => {

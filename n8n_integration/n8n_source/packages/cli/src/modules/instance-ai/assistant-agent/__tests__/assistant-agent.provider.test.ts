@@ -7,7 +7,7 @@ import {
 } from '@n8n/api-types';
 import type { Logger } from '@n8n/backend-common';
 import type { GlobalConfig } from '@n8n/config';
-import type { User, UserRepository } from '@n8n/db';
+import type { Project, ProjectRepository, User, UserRepository } from '@n8n/db';
 import { hasGlobalScope } from '@n8n/permissions';
 import { UnexpectedError, UserError } from '@n8n/errors';
 
@@ -140,6 +140,10 @@ function setup() {
 	const eventService = mock<EventService>();
 	const postHogClient = mock<PostHogClient>();
 	const cloudBrowserTelemetry = mock<AssistantCloudBrowserTelemetryService>();
+	const projectRepository = mock<ProjectRepository>();
+	projectRepository.findOneBy.mockResolvedValue(
+		mock<Project>({ id: 'project-1', type: 'team', name: 'Marketing' }),
+	);
 	const provider = new AssistantAgentProvider(
 		logger,
 		globalConfig,
@@ -162,9 +166,11 @@ function setup() {
 		eventService,
 		postHogClient,
 		cloudBrowserTelemetry,
+		projectRepository,
 	);
 	return {
 		cloudBrowserTelemetry,
+		projectRepository,
 		postHogClient,
 		globalConfig,
 		eventService,
@@ -228,6 +234,7 @@ function startTurn(
 		storeWorkflowFile: vi.fn(async () => undefined),
 		startBackgroundJob: vi.fn(),
 		listRunningBackgroundJobs: vi.fn(async () => []),
+		cancelBackgroundJob: vi.fn(),
 		executionId: 'exec-1',
 		message: 'Build a digest',
 		attachments: [],
@@ -461,6 +468,58 @@ describe('AssistantAgentProvider', () => {
 				expect(provider.cloudBrowserCredentialPolicy()).toBe(policy);
 			},
 		);
+	});
+
+	describe('onBackgroundJobCardAnswered', () => {
+		const hostnameCard = {
+			toolName: 'browser_start_session',
+			suspendPayload: { type: 'approval', kind: 'host', hostname: 'github.com' },
+		};
+
+		it('records an answer to an approval card of a background job as an answer in the chat', () => {
+			const { provider, eventService, usageService } = setup();
+
+			provider.onBackgroundJobCardAnswered({
+				user,
+				thread,
+				card: hostnameCard,
+				resumeData: { approved: true, scope: 'session' },
+			});
+
+			expect(eventService.emit).toHaveBeenCalledWith('assistant-approval-decided', {
+				user: expect.objectContaining({ id: 'user-1' }),
+				threadId: 'thread-1',
+				projectId: 'project-1',
+				toolName: 'browser_start_session',
+				approved: true,
+				scope: 'session',
+				decidedBy: 'user',
+			});
+			expect(usageService.recordAction).toHaveBeenCalledWith(
+				{ userId: 'user-1', threadId: 'thread-1', projectId: 'project-1' },
+				{ type: 'card-answered', data: { toolName: 'browser_start_session', approved: true } },
+			);
+		});
+
+		it('records nothing for an answer that approves nothing, such as giving the browser back', () => {
+			const { provider, eventService, usageService } = setup();
+
+			provider.onBackgroundJobCardAnswered({
+				user,
+				thread,
+				card: {
+					toolName: 'browser_request_user_action',
+					suspendPayload: { type: 'userAction', reason: 'Sign in' },
+				},
+				resumeData: { returned: true },
+			});
+
+			expect(eventService.emit).not.toHaveBeenCalledWith(
+				'assistant-approval-decided',
+				expect.anything(),
+			);
+			expect(usageService.recordAction).not.toHaveBeenCalled();
+		});
 	});
 
 	describe('cloud browser logins of a job', () => {
@@ -893,8 +952,14 @@ describe('AssistantAgentProvider', () => {
 				createCredential?: InstanceAiPermissions['createCredential'];
 			} = {},
 		) {
-			const { provider, turnEnvironment, settingsService, postHogClient, cloudBrowserTelemetry } =
-				setup();
+			const {
+				provider,
+				turnEnvironment,
+				settingsService,
+				postHogClient,
+				cloudBrowserTelemetry,
+				projectRepository,
+			} = setup();
 			settingsService.isCloudBrowserEnabled.mockReturnValue(enabled);
 			settingsService.getPermissions.mockReturnValue({
 				fetchUrl,
@@ -905,7 +970,12 @@ describe('AssistantAgentProvider', () => {
 			await provider.prepareTurn(turn);
 			const runtime: AssistantTurnRuntime = turnEnvironment.create.mock.calls[0][1];
 			if (!runtime.cloudBrowser) throw new Error('The turn runtime has no cloud browser');
-			return { provider, cloudBrowserTelemetry, cloudBrowser: runtime.cloudBrowser };
+			return {
+				provider,
+				cloudBrowserTelemetry,
+				projectRepository,
+				cloudBrowser: runtime.cloudBrowser,
+			};
 		}
 
 		async function cloudBrowserOf(
@@ -1069,6 +1139,7 @@ describe('AssistantAgentProvider', () => {
 					vi.mocked(turn.startBackgroundJob).mock.calls[0][0].cloudBrowserAllowedCredentials,
 				).toEqual({
 					projectId: 'project-1',
+					projectLabel: 'the "Marketing" project',
 					credentials: [{ type: 'openAiApi', name: 'OpenAI', secretFields: ['apiKey'] }],
 				});
 			});
@@ -1094,6 +1165,7 @@ describe('AssistantAgentProvider', () => {
 				expect(job.context).toContain('  - json (JSON, json, required, secret)');
 				expect(job.cloudBrowserAllowedCredentials).toEqual({
 					projectId: 'project-1',
+					projectLabel: 'the "Marketing" project',
 					credentials: [{ type: 'httpCustomAuth', name: 'Custom', secretFields: ['json'] }],
 				});
 			});
@@ -1107,6 +1179,54 @@ describe('AssistantAgentProvider', () => {
 				expect(vi.mocked(turn.startBackgroundJob).mock.calls[0][0]).not.toHaveProperty(
 					'cloudBrowserAllowedCredentials',
 				);
+			});
+
+			it.each([
+				{
+					owner: 'the user',
+					personalProjectOfUser: 'project-1',
+					projectLabel: 'your personal project',
+				},
+				{
+					owner: 'another user',
+					personalProjectOfUser: 'project-2',
+					projectLabel: 'the "Jane Doe <jane@example.com>" project',
+				},
+			])(
+				'names a personal project of $owner on the credential card as "$projectLabel"',
+				async ({ personalProjectOfUser, projectLabel }) => {
+					const turn = startTurn({ startBackgroundJob: vi.fn(async () => startedJob) });
+					const { cloudBrowser, projectRepository } = await setupCloudBrowser(turn);
+					projectRepository.findOneBy.mockResolvedValue(
+						mock<Project>({
+							id: 'project-1',
+							type: 'personal',
+							name: 'Jane Doe <jane@example.com>',
+						}),
+					);
+					projectRepository.getPersonalProjectForUser.mockResolvedValue(
+						mock<Project>({ id: personalProjectOfUser }),
+					);
+
+					await cloudBrowser.startTask(credentialTask, runOptions());
+
+					expect(projectRepository.getPersonalProjectForUser).toHaveBeenCalledWith('user-1');
+					expect(
+						vi.mocked(turn.startBackgroundJob).mock.calls[0][0].cloudBrowserAllowedCredentials,
+					).toMatchObject({ projectId: 'project-1', projectLabel });
+				},
+			);
+
+			it('refuses the task, and starts no job, when the project of the thread does not exist', async () => {
+				const turn = startTurn();
+				const { cloudBrowser, projectRepository } = await setupCloudBrowser(turn);
+				projectRepository.findOneBy.mockResolvedValue(null);
+
+				await expect(cloudBrowser.startTask(credentialTask, runOptions())).resolves.toEqual({
+					status: 'rejected',
+					message: 'The project of this conversation does not exist.',
+				});
+				expect(turn.startBackgroundJob).not.toHaveBeenCalled();
 			});
 
 			it.each([
@@ -1479,16 +1599,65 @@ describe('AssistantAgentProvider', () => {
 		it('gives the turn input the background jobs that still run, named by their title', async () => {
 			const { provider, turnEnvironment } = setup();
 			const turn = startTurn();
+			const cloudBrowserState = {
+				status: 'waitingForSignIn' as const,
+				statusChangedAt: new Date('2026-09-01T10:00:00Z'),
+				hostname: 'example.com',
+			};
 			vi.mocked(turn.listRunningBackgroundJobs).mockResolvedValue([
-				{ id: 'job-1', title: 'Check flight prices' },
+				{ id: 'job-1', title: 'Check flight prices', cloudBrowserState },
 			]);
 
 			await provider.prepareTurn(turn);
 
 			const runtime = turnEnvironment.create.mock.calls[0][1];
 			await expect(runtime.getRunningBackgroundTasks?.()).resolves.toEqual([
-				{ role: 'Check flight prices', taskId: 'job-1' },
+				{ role: 'Check flight prices', taskId: 'job-1', cloudBrowserState },
 			]);
+		});
+
+		it('cancels a background job for the task control tool and gives it the outcome', async () => {
+			const { provider, turnEnvironment } = setup();
+			const turn = startTurn({
+				cancelBackgroundJob: vi.fn(async () => ({ outcome: 'not-found' as const })),
+			});
+
+			await provider.prepareTurn(turn);
+
+			const runtime = turnEnvironment.create.mock.calls[0][1];
+			await expect(runtime.cancelBackgroundTask?.('job-1')).resolves.toEqual({
+				outcome: 'not-found',
+			});
+			expect(turn.cancelBackgroundJob).toHaveBeenCalledWith('job-1');
+		});
+
+		it('gives the login results of a cancelled browser job once', async () => {
+			const { provider, turnEnvironment } = setup();
+			const turn = startTurn({
+				// The browser reports the logins while the cancel waits for its release.
+				cancelBackgroundJob: vi.fn(async () => {
+					provider.onCloudBrowserLoginsSettled('assistant-browser', 'job-thread-1', [
+						{ domain: 'github.com', status: 'saved' },
+					]);
+					return { outcome: 'cancelled' as const, jobThreadId: 'job-thread-1' };
+				}),
+			});
+			await provider.prepareTurn(turn);
+			const runtime = turnEnvironment.create.mock.calls[0][1];
+
+			await expect(runtime.cancelBackgroundTask?.('job-1')).resolves.toEqual({
+				outcome: 'cancelled',
+				loginMessages: ['Logins saved: github.com.'],
+			});
+
+			vi.mocked(turn.cancelBackgroundJob).mockResolvedValue({
+				outcome: 'cancelled',
+				jobThreadId: 'job-thread-1',
+			});
+			await expect(runtime.cancelBackgroundTask?.('job-1')).resolves.toEqual({
+				outcome: 'cancelled',
+				loginMessages: [],
+			});
 		});
 
 		it('builds a start turn with the runtime state of the Agents turn', async () => {
@@ -1513,7 +1682,6 @@ describe('AssistantAgentProvider', () => {
 			expect(runtime.resourceId).toBe('system-chat:user-1');
 			await expect(runtime.getProjectId()).resolves.toBe('project-1');
 			expect(runtime.sessionGrants).toBe(turn.sessionGrants);
-			expect(runtime.cancelBackgroundTask).toBeUndefined();
 
 			expect(turnInput.buildInput).toHaveBeenCalledWith(
 				expect.anything(),
@@ -1846,6 +2014,7 @@ describe('AssistantAgentProvider', () => {
 				storeWorkflowFile: vi.fn(async () => undefined),
 				startBackgroundJob: vi.fn(),
 				listRunningBackgroundJobs: vi.fn(async () => []),
+				cancelBackgroundJob: vi.fn(),
 				runId: 'agent-run-1',
 				toolCallId: 'tool-call-1',
 				checkpointHostMetadata: { assistantTurn: { runId: 'run-1', messageGroupId: 'mg-1' } },
@@ -2143,6 +2312,31 @@ describe('AssistantAgentProvider', () => {
 			);
 		});
 
+		it('leaves source handling off for the existing research tool', async () => {
+			const { provider } = setup();
+			const handle = await provider.prepareTurn(startTurn());
+			expect(handle.runOptions?.onWebSources).toBeUndefined();
+		});
+
+		it('stores one list of web sources for the reply across model calls', async () => {
+			const { provider, environment } = setup();
+			environment.context.nativeWebSearch = true;
+			const turn = startTurn();
+			const handle = await provider.prepareTurn(turn);
+			handle.runOptions?.onWebSources?.([{ url: 'https://example.org/docs' }]);
+			handle.runOptions?.onWebSources?.([
+				{ url: 'https://example.org/docs', title: 'Guide' },
+				{ url: 'http://example.net/help' },
+			]);
+			await handle.onSettled?.({ executionId: 'exec-1', status: 'completed' });
+			expect(turn.emitHostEvent).toHaveBeenCalledWith('web-sources', {
+				sources: [
+					{ url: 'https://example.org/docs', title: 'Guide' },
+					{ url: 'http://example.net/help' },
+				],
+			});
+		});
+
 		describe('settled turn telemetry', () => {
 			const scope = { thread_id: 'thread-1', runtime: 'agents' };
 			const text = (delta: string) => ({ type: 'text-delta', delta }) as never;
@@ -2333,6 +2527,7 @@ describe('AssistantAgentProvider', () => {
 					storeWorkflowFile: vi.fn(async () => undefined),
 					startBackgroundJob: vi.fn(),
 					listRunningBackgroundJobs: vi.fn(async () => []),
+					cancelBackgroundJob: vi.fn(),
 					runId: 'agent-run-1',
 					toolCallId: 'tc-1',
 					checkpointHostMetadata: { assistantTurn: { runId: 'run-1', messageGroupId: 'mg-1' } },
@@ -2573,6 +2768,7 @@ describe('AssistantAgentProvider', () => {
 					storeWorkflowFile: vi.fn(async () => undefined),
 					startBackgroundJob: vi.fn(),
 					listRunningBackgroundJobs: vi.fn(async () => []),
+					cancelBackgroundJob: vi.fn(),
 					runId: 'agent-run-1',
 					toolCallId: 'tc-1',
 					checkpointHostMetadata: { assistantTurn: { runId: 'run-1', messageGroupId: 'mg-1' } },
@@ -2951,6 +3147,7 @@ describe('AssistantAgentProvider', () => {
 				storeWorkflowFile: start.storeWorkflowFile,
 				startBackgroundJob: start.startBackgroundJob,
 				listRunningBackgroundJobs: start.listRunningBackgroundJobs,
+				cancelBackgroundJob: start.cancelBackgroundJob,
 				runId: 'agent-run-1',
 				toolCallId: 'tool-call-1',
 				checkpointHostMetadata: { assistantTurn: { runId: 'run-1', messageGroupId: 'mg-1' } },
@@ -3105,6 +3302,7 @@ describe('AssistantAgentProvider', () => {
 					storeWorkflowFile: start.storeWorkflowFile,
 					startBackgroundJob: start.startBackgroundJob,
 					listRunningBackgroundJobs: start.listRunningBackgroundJobs,
+					cancelBackgroundJob: start.cancelBackgroundJob,
 					runId: 'agent-run-1',
 					toolCallId: 'tool-call-1',
 					checkpointHostMetadata: { assistantTurn: { runId: 'run-1', messageGroupId: 'mg-1' } },
@@ -3224,6 +3422,7 @@ describe('AssistantAgentProvider', () => {
 						storeWorkflowFile: start.storeWorkflowFile,
 						startBackgroundJob: start.startBackgroundJob,
 						listRunningBackgroundJobs: start.listRunningBackgroundJobs,
+						cancelBackgroundJob: start.cancelBackgroundJob,
 						runId: 'agent-run-1',
 						toolCallId: 'tool-call-1',
 						checkpointHostMetadata: {

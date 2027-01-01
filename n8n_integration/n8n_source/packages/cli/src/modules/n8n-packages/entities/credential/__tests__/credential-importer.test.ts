@@ -53,7 +53,7 @@ describe('CredentialImporter', () => {
 	const credentialsOverwrites = mock<CredentialsOverwrites>();
 	const credentialTypes = mock<CredentialTypes>();
 	const targetProject = mock<Project>({ id: 'project-target' });
-	const user = mock<User>({ id: 'user-1', role: GLOBAL_OWNER_ROLE });
+	const user = Object.assign(mock<User>(), { id: 'user-1', role: GLOBAL_OWNER_ROLE });
 
 	let importer: CredentialImporter;
 
@@ -568,6 +568,35 @@ describe('CredentialImporter', () => {
 			).rejects.toBeInstanceOf(ForbiddenError);
 		});
 	});
+	describe('missing credential under id-only', () => {
+		const missing = packageCredential({ id: 'missing-cred', name: 'Missing GitHub' });
+
+		it('blocks when another credential on the instance has the source id', async () => {
+			const member = mock<User>({ id: 'member-1', role: { slug: 'global:member', scopes: [] } });
+			credentialsService.findUsageScopes.mockResolvedValue(new Map([['missing-cred', 'project']]));
+			const request = bindingRequest([missing], { missingMode: 'create-stub' });
+
+			const plan = await importer.plan({ ...context, user: member }, request);
+
+			expect(plan.stubIds.size).toBe(0);
+			expect(importer.blockingFailures(request, plan)).toEqual([
+				expect.objectContaining({ sourceId: 'missing-cred', existsOnInstance: true }),
+			]);
+		});
+
+		it('does not mark failures under name-and-type', async () => {
+			credentialsService.findUsageScopes.mockResolvedValue(new Map([['missing-cred', 'project']]));
+			const request = bindingRequest([missing], {
+				missingMode: 'create-stub',
+				matchingMode: 'name-and-type',
+			});
+
+			const plan = await importer.plan(context, request);
+
+			expect(plan.failures).toEqual([expect.not.objectContaining({ existsOnInstance: true })]);
+		});
+	});
+
 	describe('conflict policy', () => {
 		const EXPRESSION = '={{ $vars.githubToken }}';
 		const requirement = packageCredential({

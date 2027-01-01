@@ -1,7 +1,7 @@
 import type {
 	AgentKnowledgeCollectionDto,
 	CreateKnowledgeCollectionDto,
-	KnowledgeCollectionAgentDto,
+	KnowledgeCollectionAgentUsageDto,
 	KnowledgeCollectionDto,
 	KnowledgeCollectionFileDto,
 	KnowledgeCollectionFileListResponse,
@@ -35,6 +35,19 @@ export async function fetchProjectCollections(
 		'GET',
 		`/projects/${projectId}/knowledge/collections`,
 	);
+}
+
+export async function fetchProjectCollectionCount(
+	context: IRestApiContext,
+	projectId: string,
+): Promise<number> {
+	const { count } = await makeRestApiRequest<{ count: number }>(
+		context,
+		'GET',
+		`/projects/${projectId}/knowledge/collections/count`,
+	);
+
+	return count;
 }
 
 export async function updateCollectionsSettings(
@@ -209,8 +222,8 @@ export async function listCollectionAgents(
 	context: IRestApiContext,
 	projectId: string,
 	collectionId: string,
-): Promise<KnowledgeCollectionAgentDto[]> {
-	return await makeRestApiRequest<KnowledgeCollectionAgentDto[]>(
+): Promise<KnowledgeCollectionAgentUsageDto[]> {
+	return await makeRestApiRequest<KnowledgeCollectionAgentUsageDto[]>(
 		context,
 		'GET',
 		`/projects/${projectId}/knowledge/collections/${collectionId}/agents`,

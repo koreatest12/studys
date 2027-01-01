@@ -86,6 +86,8 @@ const props = defineProps<{
 	isArchived: IWorkflowDb['isArchived'];
 	isNewWorkflow: boolean;
 	workflowPermissions: PermissionsRecord['workflow'];
+	/** Turns off Shift+P, Ctrl+S and Ctrl+U, for a host that keeps the component out of sight. */
+	disableKeybindings?: boolean;
 }>();
 
 const uiStore = useUIStore();
@@ -142,13 +144,20 @@ const isApprovalRequired = computed(() => approvalRequiredBy.value !== null);
 
 /** Whether the editor holds anything beyond the live version. */
 const hasUnpublishedChanges = computed(
-	() =>
-		workflowDocumentStore.value.versionId !== activeVersion.value?.versionId ||
-		uiStore.hasUnsavedWorkflowChanges,
+	() => !workflowDocumentStore.value.isSavedContentPublished || uiStore.hasUnsavedWorkflowChanges,
 );
 
-/** Re-applying the live version needs no review, e.g. to retry a failed publication. */
-const savedVersionIsLive = computed(() => !!activeVersion.value && !hasUnpublishedChanges.value);
+/**
+ * Re-applying the live version needs no review, e.g. to retry a failed publication.
+ * This compares the version IDs, not the content: a restored version is a new version,
+ * so the server requires a review for it even when its content is already live.
+ */
+const savedVersionIsLive = computed(
+	() =>
+		!!activeVersion.value &&
+		workflowDocumentStore.value.versionId === activeVersion.value.versionId &&
+		!uiStore.hasUnsavedWorkflowChanges,
+);
 
 /** An approved version needs no new review, e.g. when the publish after the approval failed. */
 const savedVersionIsApproved = computed(() => {
@@ -951,28 +960,31 @@ const onDropdownMenuSelect = async (action: VERSION_ACTIONS) => {
 	}
 };
 
-useKeybindings({
-	shift_p: {
-		disabled: () => shouldDisablePublishButton.value,
-		run: async () => {
-			await onPublishButtonClick();
+useKeybindings(
+	{
+		shift_p: {
+			disabled: () => shouldDisablePublishButton.value,
+			run: async () => {
+				await onPublishButtonClick();
+			},
+		},
+		'ctrl+s': {
+			disabled: () =>
+				!isNamedVersionsEnabled.value ||
+				!hasUpdatePermission.value ||
+				!workflowDocumentStore.value.versionId,
+			run: async () => {
+				await onNameVersion();
+			},
+		},
+		'ctrl+u': {
+			disabled: () =>
+				!activeVersion.value || !hasUnpublishPermission.value || collaborationReadOnly.value,
+			run: onUnpublish,
 		},
 	},
-	'ctrl+s': {
-		disabled: () =>
-			!isNamedVersionsEnabled.value ||
-			!hasUpdatePermission.value ||
-			!workflowDocumentStore.value.versionId,
-		run: async () => {
-			await onNameVersion();
-		},
-	},
-	'ctrl+u': {
-		disabled: () =>
-			!activeVersion.value || !hasUnpublishPermission.value || collaborationReadOnly.value,
-		run: onUnpublish,
-	},
-});
+	{ disabled: () => props.disableKeybindings === true },
+);
 
 // Experiment cleanup (169_clarify_publishing)
 // Variant A: whether the Publish button gets the first-publish styling and the message.
